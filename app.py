@@ -105,7 +105,7 @@ def verify_webhook():
 
 
 def handle_facebook_event(entry):
-    """بوست/فيديو جديد نزل ع صفحة فيسبوك."""
+    """بوست/فيديو جديد نزل ȹ صفحة فيسبوك."""
     page_id = entry.get("id")
     for change in entry.get("changes", []):
         if change.get("field") != "feed":
@@ -263,8 +263,65 @@ def handle_moh_reply(text):
     save_state(state)
     logger.info("Matched reply to pending post(s): %s", record)
 
-    # TODO: الخطوة الجاية - استدعاء ManyChat API وتعبنة الحقول المخصصة
-    # لكل بوست (فيسبوك/انستجرام) بالسعر والفرع يلي وصلونا بـ text.
+    # ملاحظة: ما عاد نحتاج نستدعي ManyChat API من هون.
+    # بدل هيك، ManyChat هو يلي رح يسأل السيرفر (عبر /manychat/lookup)
+    # وقت ما يجي تعليق على أي فيديو - شوف الراوت تحت.
+
+
+@app.route("/manychat/lookup", methods=["GET", "POST"])
+def manychat_lookup():
+    """
+    ManyChat (خطوة External Request) بتنادي هالراوت وبتبعت رقم البوست/الفيديو
+    يلي الزبون علّق عليه (post_id لفيسبوك أو media_id لانستجرام).
+    احنا برجعله آخر سعر/فرع موح بعتهم لنفس الفيديو بالضبط (من يلي اتسجل
+    سابقًا عبر رد الواتساب).
+
+    الرد:
+      {"found": true, "reply_text": "25 دينار - فرع الحرية"}
+      أو
+      {"found": false}   -> لو ما لقينا هالفيديو بالذات (مثلاً لسا ما انضاف
+                             اكتشاف بوست انستجرام، أو موحو لسا ما رد عليه).
+    """
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+    else:
+        data = request.args
+
+    platform = (data.get("platform") or "").strip().lower()
+    post_id = str(data.get("post_id") or data.get("media_id") or "").strip()
+
+    if not post_id:
+        return jsonify({"found": False, "error": "missing post_id"}), 200
+
+    state = load_state()
+    history = state.get("history", [])
+
+    found = None
+    for record in reversed(history):  # الأحدث أولاً
+        posts = record.get("posts", {})
+        if platform:
+            entry = posts.get(platform)
+            if entry and str(entry.get("post_id")) == post_id:
+                found = record
+                break
+        else:
+            for entry in posts.values():
+                if str(entry.get("post_id")) == post_id:
+                    found = record
+                    break
+            if found:
+                break
+
+    if not found:
+        logger.info("ManyChat lookup miss: platform=%s post_id=%s", platform, post_id)
+        return jsonify({"found": False}), 200
+
+    reply_text = found.get("reply_text", "")
+    logger.info(
+        "ManyChat lookup hit: platform=%s post_id=%s -> %s",
+        platform, post_id, reply_text,
+    )
+    return jsonify({"found": True, "reply_text": reply_text}), 200
 
 
 @app.route("/webhook", methods=["POST"])
