@@ -386,14 +386,11 @@ def poll_facebook_comments_once():
             continue
 
         if post_id not in initialized_posts:
-            # أول فحص لهالبوست: منسجل التعليقات الموجودة حاليًا كـ "متجاوَب عليها"
-            # بدون رد فعلي، عشان ما نرد على تعليقات قديمة من قبل ما نفعّل الميزة.
-            for c in comments:
-                replied_ids.add(str(c["id"]))
+            # أول فحص لهالبوست: منرد على أي تعليق موجود حالياً (غالباً نفس تعليق
+            # الاختبار يلي صار بعد ما انسجل السعر مباشرة) بدل ما نتجاهله.
             initialized_posts.add(post_id)
             state_changed = True
-            logger.info("Comment polling initialized for post %s (%d existing comments).", post_id, len(comments))
-            continue
+            logger.info("Comment polling initialized for post %s (%d existing comments) - replying now.", post_id, len(comments))
 
         for c in comments:
             comment_id = str(c.get("id"))
