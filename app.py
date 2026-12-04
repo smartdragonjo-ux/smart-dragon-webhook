@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+import threading
 import time
 
 import requests
@@ -21,6 +22,14 @@ MOH_NOTIFY_NUMBER = os.environ.get("MOH_NOTIFY_NUMBER", "")
 
 WHATSAPP_API_VERSION = "v21.0"
 
+# --- فحص دوري (Polling) لمنشورات صفحة فيسبوك ---
+# بديل عن الـ Webhook لحقل "feed" يلي مش متوفر حاليًا بالتطبيق.
+# لازم نحصل على Page Access Token دائم + رقم تعريف الصفحة.
+FB_PAGE_ACCESS_TOKEN = os.environ.get("FB_PAGE_ACCESS_TOKEN", "")
+FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "")
+FB_POLL_INTERVAL_SECONDS = int(os.environ.get("FB_POLL_INTERVAL_SECONDS", "180"))
+GRAPH_API_VERSION = "v21.0"
+
 # ملف بسيط نخزن فيه آخر بوست ما زلنا منستنى سعره/فرعه
 STATE_FILE = os.path.join(os.path.dirname(__file__), "state.json")
 
@@ -32,7 +41,7 @@ def load_state():
                 return json.load(f)
         except Exception:
             logger.exception("Failed to read state file")
-    return {"pending": None, "history": []}
+    return {"pending": None, "history": [], "seen_fb_post_ids": [], "fb_poll_initialized": False}
 
 
 def save_state(state):
@@ -120,6 +129,82 @@ def handle_facebook_event(entry):
         notify_new_post(platform="facebook", post_id=post_id, link=link, page_id=page_id)
 
 
+def poll_facebook_posts_once():
+    """بتسأل فيسبوك: في بوست جديد على الصفحة؟ (بديل الـ Webhook)."""
+    if not FB_PAGE_ACCESS_TOKEN or not FB_PAGE_ID:
+        return
+
+    url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{FB_PAGE_ID}/posts"
+    params = {
+        "fields": "id,created_time,permalink_url",
+        "limit": 10,
+        "access_token": FB_PAGE_ACCESS_TOKEN,
+    }
+
+    try:
+        resp = requests.get(url, params=params, timeout=15)
+        if resp.status_code != 200:
+            logger.warning("FB polling failed status=%s body=%s", resp.status_code, resp.text)
+            return
+        posts = resp.json().get("data", [])
+    except Exception:
+        logger.exception("Failed to poll Facebook posts")
+        return
+
+    if not posts:
+        return
+
+    state = load_state()
+    seen_ids = set(state.get("seen_fb_post_ids", []))
+
+    # أول مرة منشغّل فيها الفحص الدوري: نسجل البوستات الموجودة حاليًا كـ "معروفة"
+    # بدون ما نبعت إشعار عنها (مش جديدة، كانت موجودة من قبل).
+    if not state.get("fb_poll_initialized"):
+        for p in posts:
+            seen_ids.add(p["id"])
+        state["seen_fb_post_ids"] = list(seen_ids)[-200:]
+        state["fb_poll_initialized"] = True
+        save_state(state)
+        logger.info("FB polling initialized with %d existing posts.", len(posts))
+        return
+
+    # البوستات الجديدة يلي لسا ما شفناها - الأقدم أولاً عشان الترتيب يصير صحيح
+    new_posts = [p for p in posts if p["id"] not in seen_ids]
+    new_posts.reverse()
+
+    for p in new_posts:
+        post_id = p["id"]
+        link = p.get("permalink_url") or f"https://www.facebook.com/{post_id}"
+        logger.info("New Facebook post detected via polling: %s", post_id)
+        notify_new_post(platform="facebook", post_id=post_id, link=link, page_id=FB_PAGE_ID)
+        seen_ids.add(post_id)
+
+    if new_posts:
+        state = load_state()
+        current_seen = set(state.get("seen_fb_post_ids", []))
+        current_seen.update(seen_ids)
+        state["seen_fb_post_ids"] = list(current_seen)[-200:]
+        save_state(state)
+
+
+def start_facebook_polling_thread():
+    if not FB_PAGE_ACCESS_TOKEN or not FB_PAGE_ID:
+        logger.warning("FB_PAGE_ACCESS_TOKEN / FB_PAGE_ID not set - polling disabled.")
+        return
+
+    def _loop():
+        logger.info("Facebook polling thread started (every %ss).", FB_POLL_INTERVAL_SECONDS)
+        while True:
+            try:
+                poll_facebook_posts_once()
+            except Exception:
+                logger.exception("Unexpected error in Facebook polling loop")
+            time.sleep(FB_POLL_INTERVAL_SECONDS)
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
+
+
 def notify_new_post(platform, post_id, link, page_id=None):
     """بتسجل البوست كـ pending وبتبعت رسالة واتساب لموح تسأله عن السعر والفرع."""
     state = load_state()
@@ -198,6 +283,10 @@ def receive_webhook():
             logger.info("Instagram event (not a new-post trigger yet): %s", entry)
 
     return jsonify({"status": "received"}), 200
+
+
+# بنشغّل الفحص الدوري لمنشورات فيسبوك عند إقلاع السيرفر (مع gunicorn بردو، مش بس python app.py)
+start_facebook_polling_thread()
 
 
 if __name__ == "__main__":
