@@ -28,6 +28,9 @@ WHATSAPP_API_VERSION = "v21.0"
 FB_PAGE_ACCESS_TOKEN = os.environ.get("FB_PAGE_ACCESS_TOKEN", "")
 FB_PAGE_ID = os.environ.get("FB_PAGE_ID", "")
 FB_POLL_INTERVAL_SECONDS = int(os.environ.get("FB_POLL_INTERVAL_SECONDS", "180"))
+# فحص دوري للتعليقات (أسرع من فحص البوستات) - بديل عن الـ webhook المباشر
+# للتعليقات يلي فيسبوك مش بيبعته فعليًا لصفحتنا.
+FB_COMMENT_POLL_INTERVAL_SECONDS = int(os.environ.get("FB_COMMENT_POLL_INTERVAL_SECONDS", "30"))
 GRAPH_API_VERSION = "v21.0"
 
 # ملف بسيط نخزن فيه آخر بوست ما زلنا منستنى سعره/فرعه
@@ -184,27 +187,24 @@ def verify_webhook():
         return "Verification failed", 403
 
 
-def handle_facebook_comment(value, page_id):
-    """تعليق جديد على بوست/فيديو فيسبوك - منرد عام (بدون سعر) + رسالة خاصة
-    فيها السعر والفرع، لو عنا سعر مسجل لهالبوست بالذات."""
-    comment_id = value.get("comment_id")
-    post_id = value.get("post_id")
-    commenter_id = (value.get("from") or {}).get("id")
-
+def process_facebook_comment(comment_id, post_id, commenter_id, page_id=None):
+    """المنطق المشترك لأي تعليق فيسبوك (جاي من webhook أو من الفحص الدوري):
+    رد عام (بدون سعر) + رسالة خاصة فيها السعر والفرع، لو عنا سعر مسجل لهالبوست.
+    بترجع True لو فعلاً رد، وFalse لو تجاهله (مكرر/بدون سعر/من الصفحة نفسها)."""
     if not comment_id or not post_id:
-        return
+        return False
 
     # ما منرد على تعليقاتنا احنا (الصفحة نفسها) عشان ما نعمل حلقة لا متناهية
     if commenter_id and page_id and str(commenter_id) == str(page_id):
-        return
+        return False
 
     if already_replied_to_comment(comment_id):
-        return
+        return False
 
     reply_text = find_reply_for_post("facebook", post_id)
     if not reply_text:
         logger.info("No saved price/branch yet for post %s - skipping auto-reply.", post_id)
-        return
+        return False
 
     public_message = "شكراً لتعليقك 🐉 بعتنالك التفاصيل عالخاص 📩"
     private_message = (
@@ -216,6 +216,15 @@ def handle_facebook_comment(value, page_id):
     reply_to_comment_publicly(comment_id, public_message)
     send_private_reply_to_comment(comment_id, private_message)
     mark_comment_replied(comment_id)
+    return True
+
+
+def handle_facebook_comment(value, page_id):
+    """تعليق جديد وصل عن طريق webhook مباشر (لو اشتغل عند فيسبوك)."""
+    comment_id = value.get("comment_id")
+    post_id = value.get("post_id")
+    commenter_id = (value.get("from") or {}).get("id")
+    process_facebook_comment(comment_id, post_id, commenter_id, page_id)
 
 
 def handle_facebook_event(entry):
@@ -324,6 +333,104 @@ def start_facebook_polling_thread():
     t.start()
 
 
+def get_facebook_post_ids_to_watch():
+    """بوستات فيسبوك يلي عندها سعر/فرع مسجل (آخر 20) - هذول يلي بنفحص تعليقاتهم."""
+    state = load_state()
+    history = state.get("history", [])
+    post_ids = []
+    for record in reversed(history):
+        entry = record.get("posts", {}).get("facebook")
+        if entry and entry.get("post_id"):
+            pid = str(entry["post_id"])
+            if pid not in post_ids:
+                post_ids.append(pid)
+        if len(post_ids) >= 20:
+            break
+    return post_ids
+
+
+def poll_facebook_comments_once():
+    """بديل عن الـ webhook المباشر للتعليقات (يلي فيسبوك مش بيبعته فعليًا لصفحتنا):
+    بتفحص تعليقات آخر الفيديوهات يلي عندها سعر مسجل، وبترد تلقائيًا على الجديد منها."""
+    if not FB_PAGE_ACCESS_TOKEN:
+        return
+
+    post_ids = get_facebook_post_ids_to_watch()
+    if not post_ids:
+        return
+
+    state = load_state()
+    initialized_posts = set(state.get("fb_comment_poll_initialized_posts", []))
+    replied_ids = set(state.get("replied_comment_ids", []))
+    state_changed = False
+
+    for post_id in post_ids:
+        url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{post_id}/comments"
+        params = {
+            "fields": "id,from",
+            "order": "reverse_chronological",
+            "limit": 50,
+            "access_token": FB_PAGE_ACCESS_TOKEN,
+        }
+        try:
+            resp = requests.get(url, params=params, timeout=15)
+            if resp.status_code != 200:
+                logger.warning(
+                    "FB comments polling failed post=%s status=%s body=%s",
+                    post_id, resp.status_code, resp.text,
+                )
+                continue
+            comments = resp.json().get("data", [])
+        except Exception:
+            logger.exception("Failed to poll Facebook comments for post %s", post_id)
+            continue
+
+        if post_id not in initialized_posts:
+            # أول فحص لهالبوست: منسجل التعليقات الموجودة حاليًا كـ "متجاوَب عليها"
+            # بدون رد فعلي، عشان ما نرد على تعليقات قديمة من قبل ما نفعّل الميزة.
+            for c in comments:
+                replied_ids.add(str(c["id"]))
+            initialized_posts.add(post_id)
+            state_changed = True
+            logger.info("Comment polling initialized for post %s (%d existing comments).", post_id, len(comments))
+            continue
+
+        for c in comments:
+            comment_id = str(c.get("id"))
+            if comment_id in replied_ids:
+                continue
+            commenter_id = (c.get("from") or {}).get("id")
+            did_reply = process_facebook_comment(comment_id, post_id, commenter_id, FB_PAGE_ID)
+            replied_ids.add(comment_id)
+            state_changed = True
+            if did_reply:
+                logger.info("Auto-replied to comment %s on post %s via polling.", comment_id, post_id)
+
+    if state_changed:
+        state = load_state()
+        state["fb_comment_poll_initialized_posts"] = list(initialized_posts)[-200:]
+        state["replied_comment_ids"] = list(replied_ids)[-500:]
+        save_state(state)
+
+
+def start_facebook_comment_polling_thread():
+    if not FB_PAGE_ACCESS_TOKEN:
+        logger.warning("FB_PAGE_ACCESS_TOKEN not set - comment polling disabled.")
+        return
+
+    def _loop():
+        logger.info("Facebook comment polling thread started (every %ss).", FB_COMMENT_POLL_INTERVAL_SECONDS)
+        while True:
+            try:
+                poll_facebook_comments_once()
+            except Exception:
+                logger.exception("Unexpected error in Facebook comment polling loop")
+            time.sleep(FB_COMMENT_POLL_INTERVAL_SECONDS)
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
+
+
 def notify_new_post(platform, post_id, link, page_id=None):
     """بتسجل البوست كـ pending وبتبعت رسالة واتساب لموح تسأله عن السعر والفرع."""
     state = load_state()
@@ -352,12 +459,7 @@ def notify_new_post(platform, post_id, link, page_id=None):
 
 
 def handle_whatsapp_event(entry):
-    """رد موح جاي من واتساب - نحاول نربطه بالبوست المعلّق."""
-    for change in entry.get("changes", []):
-        value = change.get("value", {})
-        messages = value.get("messages", [])
-        for msg in messages:
-            if msg.get("type") != "text":
+    """رد موحاc msg.get("type") != "text":
                 continue
             from_number = msg.get("from")
             text = msg.get("text", {}).get("body", "")
@@ -382,9 +484,9 @@ def handle_moh_reply(text):
     save_state(state)
     logger.info("Matched reply to pending post(s): %s", record)
 
-    # ملاحظة: ما عاد نحتاج نستدعي ManyChat API من هون.
-    # هلأ سيرفرنا هو يلي برد تلقائياً على تعليقات فيسبوك مباشرة
-    # (شوف handle_facebook_comment فوق) أول ما حدا يعلّق على نفس الفيديو.
+    # ملاحظ": ما عاد نحتاج نستدعي ManyChat API من هون.
+    # هلا سيرفرنا هو يلي برد تلقائياً على تعليقات فيسبوك مباشرة
+    # (شوف handle_facebook_comment فوق) أو ما حدا يعلفق على نفس الفيديو.
     # راوت /manychat/lookup لسا موجود تحت كخيار احتياطي.
 
 
@@ -393,14 +495,14 @@ def manychat_lookup():
     """
     ManyChat (خطوة External Request) بتنادي هالراوت وبتبعت رقم البوست/الفيديو
     يلي الزبون علّق عليه (post_id لفيسبوك أو media_id لانستجرام).
-    احنا برجعله آخر سعر/فرع موح تعتهم لنفس الفيديو بالضبط (من يلي اتسجل
+    احنا برجعله آخر سعر/فرع موح بعتهم لنفس الفيديو بالضبط (من يلي اتسجل
     سابقًا عبر رد الواتساب).
 
     الرد:
       {"found": true, "reply_text": "25 دينار - فرع الحرية"}
       أو
       {"found": false}   -> لو ما لقينا هالفيديو بالذات (مثلاً لسا ما انضاف
-                             اكتشاف بوستات انستجرام، أو موح لسا ما رد عليه).
+                             اكتشاف بوستات انستجرام، أو موح لسا ما رد عليو).
     """
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
@@ -437,14 +539,15 @@ def receive_webhook():
         elif object_type == "whatsapp_business_account":
             handle_whatsapp_event(entry)
         elif object_type == "instagram":
-            # لسا ما في حدث مباشر لاكتشاف بوست انستجرام (بس تعليقات حاليًا)
+            # لسا ما في حدث مباشر لاكتشاف بوست انستجرام جديد (بس تعليقات حاليًا)
             logger.info("Instagram event (not a new-post trigger yet): %s", entry)
 
     return jsonify({"status": "received"}), 200
 
 
-# بنشغّل الفحص الدوري لمنشورات فيسبوك عند إقلاع السيرفر (مع gunicorn بردو، مش بس python app.py)
+# بنشغفل الفحص الدوري لمنشورات فيسبوك + تعليقاتها عند إقلاع السيرفر (مع gunicorn بردو، مش بس python app.py)
 start_facebook_polling_thread()
+start_facebook_comment_polling_thread()
 
 
 if __name__ == "__main__":
