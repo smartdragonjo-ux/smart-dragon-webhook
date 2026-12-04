@@ -459,7 +459,12 @@ def notify_new_post(platform, post_id, link, page_id=None):
 
 
 def handle_whatsapp_event(entry):
-    """رد موحاc msg.get("type") != "text":
+    """رد موح جاي من واتساب - نحاول نربطه بالبوست المعلّق."""
+    for change in entry.get("changes", []):
+        value = change.get("value", {})
+        messages = value.get("messages", [])
+        for msg in messages:
+            if msg.get("type") != "text":
                 continue
             from_number = msg.get("from")
             text = msg.get("text", {}).get("body", "")
@@ -484,9 +489,9 @@ def handle_moh_reply(text):
     save_state(state)
     logger.info("Matched reply to pending post(s): %s", record)
 
-    # ملاحظ": ما عاد نحتاج نستدعي ManyChat API من هون.
-    # هلا سيرفرنا هو يلي برد تلقائياً على تعليقات فيسبوك مباشرة
-    # (شوف handle_facebook_comment فوق) أو ما حدا يعلفق على نفس الفيديو.
+    # ملاحظة: ما عاد نحتاج نستدعي ManyChat API من هون.
+    # هلأ سيرفرنا هو يلي برد تلقائياً على تعليقات فيسبوك مباشرة
+    # (شوف handle_facebook_comment فوق) أول ما حدا يعلّق على نفس الفيديو.
     # راوت /manychat/lookup لسا موجود تحت كخيار احتياطي.
 
 
@@ -502,7 +507,7 @@ def manychat_lookup():
       {"found": true, "reply_text": "25 دينار - فرع الحرية"}
       أو
       {"found": false}   -> لو ما لقينا هالفيديو بالذات (مثلاً لسا ما انضاف
-                             اكتشاف بوستات انستجرام، أو موح لسا ما رد عليو).
+                             اكتشاف بوستات انستجرام، أو موح لسا ما رد عليه).
     """
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
@@ -545,7 +550,7 @@ def receive_webhook():
     return jsonify({"status": "received"}), 200
 
 
-# بنشغفل الفحص الدوري لمنشورات فيسبوك + تعليقاتها عند إقلاع السيرفر (مع gunicorn بردو، مش بس python app.py)
+# بنشغّل الفحص الدوري لمنشورات فيسبوك + تعليقاتها عند إقلاع السيرفر (مع gunicorn بردو، مش بس python app.py)
 start_facebook_polling_thread()
 start_facebook_comment_polling_thread()
 
