@@ -79,6 +79,86 @@ def send_whatsapp_message(to_number, text):
         return False
 
 
+def find_reply_for_post(platform, post_id):
+    """بيدور على آخر سعر/فرع موح بعته لنفس البوست/الفيديو بالضبط (الأحدث أولاً)."""
+    state = load_state()
+    history = state.get("history", [])
+    platform = (platform or "").strip().lower()
+    post_id = str(post_id or "").strip()
+    if not post_id:
+        return None
+
+    for record in reversed(history):
+        posts = record.get("posts", {})
+        if platform:
+            entry = posts.get(platform)
+            if entry and str(entry.get("post_id")) == post_id:
+                return record.get("reply_text", "")
+        else:
+            for entry in posts.values():
+                if str(entry.get("post_id")) == post_id:
+                    return record.get("reply_text", "")
+    return None
+
+
+def already_replied_to_comment(comment_id):
+    state = load_state()
+    return str(comment_id) in state.get("replied_comment_ids", [])
+
+
+def mark_comment_replied(comment_id):
+    state = load_state()
+    ids = state.get("replied_comment_ids", [])
+    ids.append(str(comment_id))
+    state["replied_comment_ids"] = ids[-500:]
+    save_state(state)
+
+
+def reply_to_comment_publicly(comment_id, message):
+    """بيرد رد عام (بدون سعر) تحت تعليق الزبون - فيسبوك."""
+    if not FB_PAGE_ACCESS_TOKEN:
+        logger.warning("FB_PAGE_ACCESS_TOKEN missing - cannot post public reply.")
+        return False
+    url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/{comment_id}/comments"
+    try:
+        resp = requests.post(
+            url,
+            data={"message": message, "access_token": FB_PAGE_ACCESS_TOKEN},
+            timeout=15,
+        )
+        logger.info("Public comment reply status=%s body=%s", resp.status_code, resp.text)
+        return resp.status_code == 200
+    except Exception:
+        logger.exception("Failed to post public comment reply")
+        return False
+
+
+def send_private_reply_to_comment(comment_id, message):
+    """بيبعت رسالة خاصة (Private Reply) لصاحب التعليق فيها السعر والفرع - فيسبوك.
+    بتحتاج صلاحية pages_messaging. لحد ما توافق مراجعة فيسبوك، بتشتغل بس
+    مع المستخدمين يلي إلهم دور بالتطبيق (مسؤول/مختبر)."""
+    if not FB_PAGE_ACCESS_TOKEN:
+        logger.warning("FB_PAGE_ACCESS_TOKEN missing - cannot send private reply.")
+        return False
+    url = f"https://graph.facebook.com/{GRAPH_API_VERSION}/me/messages"
+    payload = {
+        "recipient": {"comment_id": comment_id},
+        "message": {"text": message},
+    }
+    try:
+        resp = requests.post(
+            url,
+            params={"access_token": FB_PAGE_ACCESS_TOKEN},
+            json=payload,
+            timeout=15,
+        )
+        logger.info("Private reply status=%s body=%s", resp.status_code, resp.text)
+        return resp.status_code == 200
+    except Exception:
+        logger.exception("Failed to send private reply")
+        return False
+
+
 @app.route("/", methods=["GET"])
 def health_check():
     """صفحة بسيطة للتأكد إن السيرفر شغال."""
@@ -104,8 +184,42 @@ def verify_webhook():
         return "Verification failed", 403
 
 
+def handle_facebook_comment(value, page_id):
+    """تعليق جديد على بوست/فيديو فيسبوك - منرد عام (بدون سعر) + رسالة خاصة
+    فيها السعر والفرع، لو عنا سعر مسجل لهالبوست بالذات."""
+    comment_id = value.get("comment_id")
+    post_id = value.get("post_id")
+    commenter_id = (value.get("from") or {}).get("id")
+
+    if not comment_id or not post_id:
+        return
+
+    # ما منرد على تعليقاتنا احنا (الصفحة نفسها) عشان ما نعمل حلقة لا متناهية
+    if commenter_id and page_id and str(commenter_id) == str(page_id):
+        return
+
+    if already_replied_to_comment(comment_id):
+        return
+
+    reply_text = find_reply_for_post("facebook", post_id)
+    if not reply_text:
+        logger.info("No saved price/branch yet for post %s - skipping auto-reply.", post_id)
+        return
+
+    public_message = "شكراً لتعليقك 🐉 بعتنالك التفاصيل عالخاص 📩"
+    private_message = (
+        "أهلاً فيك 🐉 شكراً لاهتمامك بالفيديو!\n\n"
+        f"{reply_text}\n\n"
+        "لأي استفسار تواصل معنا واتساب 📲 0775106277"
+    )
+
+    reply_to_comment_publicly(comment_id, public_message)
+    send_private_reply_to_comment(comment_id, private_message)
+    mark_comment_replied(comment_id)
+
+
 def handle_facebook_event(entry):
-    """بوست/فيديو جديد نزل ȹ صفحة فيسبوك."""
+    """بوست/فيديو جديد، أو تعليق جديد، ع صفحة فيسبوك."""
     page_id = entry.get("id")
     for change in entry.get("changes", []):
         if change.get("field") != "feed":
@@ -113,6 +227,11 @@ def handle_facebook_event(entry):
         value = change.get("value", {})
         verb = value.get("verb")
         item = value.get("item")
+
+        # تعليق جديد على بوست - رد تلقائي (عام + خاص لو متوفر سعر)
+        if item == "comment" and verb == "add":
+            handle_facebook_comment(value, page_id)
+            continue
 
         # بس البوستات الجديدة يلي فعلاً منشورة (مش حذف أو تعديل)
         if verb != "add":
@@ -264,8 +383,9 @@ def handle_moh_reply(text):
     logger.info("Matched reply to pending post(s): %s", record)
 
     # ملاحظة: ما عاد نحتاج نستدعي ManyChat API من هون.
-    # بدل هيك، ManyChat هو يلي رح يسأل السيرفر (عبر /manychat/lookup)
-    # وقت ما يجي تعليق على أي فيديو - شوف الراوت تحت.
+    # هلأ سيرفرنا هو يلي برد تلقائياً على تعليقات فيسبوك مباشرة
+    # (شوف handle_facebook_comment فوق) أول ما حدا يعلّق على نفس الفيديو.
+    # راوت /manychat/lookup لسا موجود تحت كخيار احتياطي.
 
 
 @app.route("/manychat/lookup", methods=["GET", "POST"])
@@ -273,14 +393,14 @@ def manychat_lookup():
     """
     ManyChat (خطوة External Request) بتنادي هالراوت وبتبعت رقم البوست/الفيديو
     يلي الزبون علّق عليه (post_id لفيسبوك أو media_id لانستجرام).
-    احنا برجعله آخر سعر/فرع موح بعتهم لنفس الفيديو بالضبط (من يلي اتسجل
+    احنا برجعله آخر سعر/فرع موح تعتهم لنفس الفيديو بالضبط (من يلي اتسجل
     سابقًا عبر رد الواتساب).
 
     الرد:
       {"found": true, "reply_text": "25 دينار - فرع الحرية"}
       أو
       {"found": false}   -> لو ما لقينا هالفيديو بالذات (مثلاً لسا ما انضاف
-                             اكتشاف بوست انستجرام، أو موحو لسا ما رد عليه).
+                             اكتشاف بوستات انستجرام، أو موح لسا ما رد عليه).
     """
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
@@ -293,30 +413,11 @@ def manychat_lookup():
     if not post_id:
         return jsonify({"found": False, "error": "missing post_id"}), 200
 
-    state = load_state()
-    history = state.get("history", [])
-
-    found = None
-    for record in reversed(history):  # الأحدث أولاً
-        posts = record.get("posts", {})
-        if platform:
-            entry = posts.get(platform)
-            if entry and str(entry.get("post_id")) == post_id:
-                found = record
-                break
-        else:
-            for entry in posts.values():
-                if str(entry.get("post_id")) == post_id:
-                    found = record
-                    break
-            if found:
-                break
-
-    if not found:
+    reply_text = find_reply_for_post(platform, post_id)
+    if reply_text is None:
         logger.info("ManyChat lookup miss: platform=%s post_id=%s", platform, post_id)
         return jsonify({"found": False}), 200
 
-    reply_text = found.get("reply_text", "")
     logger.info(
         "ManyChat lookup hit: platform=%s post_id=%s -> %s",
         platform, post_id, reply_text,
@@ -336,7 +437,7 @@ def receive_webhook():
         elif object_type == "whatsapp_business_account":
             handle_whatsapp_event(entry)
         elif object_type == "instagram":
-            # لسا ما في حدث مباشر لاكتشاف بوست انستجرام جديد (بس تعليقات حاليًا)
+            # لسا ما في حدث مباشر لاكتشاف بوست انستجرام (بس تعليقات حاليًا)
             logger.info("Instagram event (not a new-post trigger yet): %s", entry)
 
     return jsonify({"status": "received"}), 200
